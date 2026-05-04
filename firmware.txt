@@ -1,0 +1,284 @@
+#include <Arduino.h>
+#include <OneWire.h>
+#include <DallasTemperature.h>
+#include <DHT.h>
+#include <ESP8266WiFi.h>
+#include <PubSubClient.h>
+#include <WiFiClientSecure.h>
+
+/* ================= WIFI ================= */
+#define WIFI_SSID "JioFi"
+#define WIFI_PASS "12345678"
+
+/* ================= MQTT ================= */
+#define MQTT_BROKER "aec7330a6b4a431a938a32666cbc9c16.s1.eu.hivemq.cloud"
+#define MQTT_PORT 8883
+#define MQTT_CLIENT_ID "farm_node_1"
+#define MQTT_USERNAME "farm-node"
+#define MQTT_PASSWORD "908870parO."
+#define MQTT_TOPIC "farm/node1/data"
+#define MQTT_CMD_TOPIC "farm/node1/cmd"
+#define MQTT_PUB_INTERVAL_MS 10000
+
+/* ================= CONFIG ================= */
+#define HEARTBEAT_INTERVAL_MS 1000
+
+#define SOIL_PIN A0
+#define PUMP_PIN 14
+#define PUMP_LED_PIN 12
+#define SOIL_TEMP_PIN 4
+#define DHT_PIN 5
+#define DHT_TYPE DHT22
+
+#define ADC_MIN_VALID 100
+#define ADC_MAX_VALID 1023
+
+#define SOIL_DRY_RAW 850
+#define SOIL_WET_RAW 350
+
+#define PUMP_ON_BELOW 30
+#define PUMP_OFF_ABOVE 45
+
+#define MAX_PUMP_ON_MS (5UL * 60UL * 1000UL)
+#define MIN_PUMP_OFF_MS (30UL * 1000UL)
+
+/* ================= STATE ================= */
+static unsigned long lastWifiAttemptMs = 0;
+static bool wifiConnected = false;
+
+static unsigned long lastSoilMs = 0;
+static unsigned long lastTempMs = 0;
+static unsigned long lastDhtMs = 0;
+
+static unsigned long pumpOnSinceMs = 0;
+static unsigned long pumpOffSinceMs = 0;
+static unsigned long pumpLifetimeMs = 0;
+static unsigned long lastLifetimeTickMs = 0;
+
+static bool pumpOn = false;
+static bool manualOverride = false;
+
+static unsigned long lastMqttPubMs = 0;
+static unsigned long lastMqttAttemptMs = 0;
+
+/* ================= FARM DATA ================= */
+struct FarmData {
+  uint16_t soilRaw;
+  uint8_t soilMoisturePct;
+  int16_t soilTempX10;
+  int16_t airTempX10;
+  int16_t humidityX10;
+  bool pumpOn;
+  bool manualOverride;
+  uint32_t pumpLifetimeMin;
+};
+
+static FarmData farm = {0};
+
+/* ================= HARDWARE ================= */
+static OneWire oneWire(SOIL_TEMP_PIN);
+static DallasTemperature soilTemp(&oneWire);
+static DHT dht(DHT_PIN, DHT_TYPE);
+static WiFiClientSecure espClient;
+static PubSubClient mqtt(espClient);
+
+/* ================= FORWARD DECL ================= */
+static void mqttCallback(char* topic, byte* payload, unsigned int length);
+
+/* ================= UTILS ================= */
+static inline int clamp(int v, int lo, int hi) {
+  if (v < lo) return lo;
+  if (v > hi) return hi;
+  return v;
+}
+
+static inline uint8_t soilPercent(int raw) {
+  raw = clamp(raw, SOIL_WET_RAW, SOIL_DRY_RAW);
+  return (uint8_t)((SOIL_DRY_RAW - raw) * 100L / (SOIL_DRY_RAW - SOIL_WET_RAW));
+}
+
+static inline int16_t toX10(float v) {
+  return (int16_t)(v * 10.0f);
+}
+
+/* ================= WIFI ================= */
+static void wifiLoop(unsigned long now) {
+  if (WiFi.status() == WL_CONNECTED) {
+    wifiConnected = true;
+    return;
+  }
+
+  wifiConnected = false;
+  if (now - lastWifiAttemptMs < 10000) return;
+
+  lastWifiAttemptMs = now;
+  WiFi.forceSleepWake();
+  delay(1);
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+}
+
+/* ================= MQTT ================= */
+static void mqttSetup() {
+  espClient.setInsecure();
+  mqtt.setServer(MQTT_BROKER, MQTT_PORT);
+  mqtt.setCallback(mqttCallback);
+}
+
+/* ================= MQTT CALLBACK ================= */
+static void mqttCallback(char* topic, byte* payload, unsigned int length) {
+  payload[length] = '\0';
+
+  if (strcmp(topic, MQTT_CMD_TOPIC) != 0) return;
+
+  if (strcmp((char*)payload, "PUMP_ON") == 0) {
+    manualOverride = true;
+    pumpOn = true;
+    pumpOnSinceMs = millis();
+    digitalWrite(PUMP_PIN, HIGH);
+    digitalWrite(PUMP_LED_PIN, LOW);
+  }
+  else if (strcmp((char*)payload, "PUMP_OFF") == 0) {
+    manualOverride = true;
+    pumpOn = false;
+    pumpOffSinceMs = millis();
+    digitalWrite(PUMP_PIN, LOW);
+    digitalWrite(PUMP_LED_PIN, HIGH);
+  }
+  else if (strcmp((char*)payload, "AUTO") == 0) {
+    manualOverride = false;
+  }
+}
+
+/* ================= SETUP ================= */
+void setup() {
+  WiFi.mode(WIFI_OFF);
+  WiFi.forceSleepBegin();
+  delay(1);
+
+  pinMode(LED_BUILTIN, OUTPUT);
+  pinMode(PUMP_PIN, OUTPUT);
+  pinMode(PUMP_LED_PIN, OUTPUT);
+  pinMode(SOIL_PIN, INPUT);
+
+  digitalWrite(PUMP_PIN, LOW);
+  digitalWrite(PUMP_LED_PIN, HIGH);
+  digitalWrite(LED_BUILTIN, HIGH);
+
+  soilTemp.begin();
+  soilTemp.setResolution(12);
+  dht.begin();
+
+  lastLifetimeTickMs = millis();
+  mqttSetup();
+}
+
+/* ================= LOOP ================= */
+void loop() {
+  unsigned long now = millis();
+
+  /* Heartbeat */
+  static unsigned long lastHb = 0;
+  if (now - lastHb >= HEARTBEAT_INTERVAL_MS) {
+    lastHb = now;
+    digitalWrite(LED_BUILTIN, !digitalRead(LED_BUILTIN));
+  }
+
+  /* Soil + Auto Pump */
+  static float smoothed = -1;
+  if (!manualOverride && now - lastSoilMs >= 5000) {
+    lastSoilMs = now;
+
+    int raw = analogRead(SOIL_PIN);
+    if (smoothed < 0) smoothed = raw;
+    else smoothed = smoothed * 0.9f + raw * 0.1f;
+
+    uint8_t moisture = soilPercent((int)smoothed);
+
+    if (!pumpOn && moisture <= PUMP_ON_BELOW && now - pumpOffSinceMs >= MIN_PUMP_OFF_MS) {
+      pumpOn = true;
+      pumpOnSinceMs = now;
+      digitalWrite(PUMP_PIN, HIGH);
+      digitalWrite(PUMP_LED_PIN, LOW);
+    }
+
+    if (pumpOn && moisture >= PUMP_OFF_ABOVE) {
+      pumpOn = false;
+      pumpOffSinceMs = now;
+      digitalWrite(PUMP_PIN, LOW);
+      digitalWrite(PUMP_LED_PIN, HIGH);
+    }
+
+    farm.soilRaw = raw;
+    farm.soilMoisturePct = moisture;
+  }
+
+  /* Pump safety */
+  if (pumpOn && now - pumpOnSinceMs >= MAX_PUMP_ON_MS) {
+    pumpOn = false;
+    manualOverride = false;
+    pumpOffSinceMs = now;
+    digitalWrite(PUMP_PIN, LOW);
+    digitalWrite(PUMP_LED_PIN, HIGH);
+  }
+
+  /* Lifetime */
+  if (pumpOn) pumpLifetimeMs += now - lastLifetimeTickMs;
+  lastLifetimeTickMs = now;
+  farm.pumpLifetimeMin = pumpLifetimeMs / 60000UL;
+
+  /* DHT */
+  if (now - lastDhtMs >= 5000) {
+    lastDhtMs = now;
+    float h = dht.readHumidity();
+    float t = dht.readTemperature();
+    if (!isnan(h) && !isnan(t)) {
+      farm.airTempX10 = toX10(t);
+      farm.humidityX10 = toX10(h);
+    }
+  }
+
+  /* Soil Temp */
+  if (now - lastTempMs >= 5000) {
+    lastTempMs = now;
+    soilTemp.requestTemperatures();
+    float c = soilTemp.getTempCByIndex(0);
+    if (c != DEVICE_DISCONNECTED_C) farm.soilTempX10 = toX10(c);
+  }
+
+  /* MQTT */
+  wifiLoop(now);
+
+  if (wifiConnected && !mqtt.connected() && now - lastMqttAttemptMs > 5000) {
+    lastMqttAttemptMs = now;
+    if (mqtt.connect(MQTT_CLIENT_ID, MQTT_USERNAME, MQTT_PASSWORD)) {
+      mqtt.subscribe(MQTT_CMD_TOPIC);
+    }
+  }
+
+  mqtt.loop();
+
+  if (mqtt.connected() && now - lastMqttPubMs >= MQTT_PUB_INTERVAL_MS) {
+    lastMqttPubMs = now;
+
+    farm.pumpOn = pumpOn;
+    farm.manualOverride = manualOverride;
+
+    char payload[256];
+    snprintf(payload, sizeof(payload),
+      "{\"soil_raw\":%u,\"soil_pct\":%u,\"soil_temp\":%.1f,"
+      "\"air_temp\":%.1f,\"humidity\":%.1f,"
+      "\"pump\":%s,\"manual\":%s,\"pump_life_min\":%lu}",
+      farm.soilRaw,
+      farm.soilMoisturePct,
+      farm.soilTempX10 / 10.0f,
+      farm.airTempX10 / 10.0f,
+      farm.humidityX10 / 10.0f,
+      farm.pumpOn ? "true" : "false",
+      farm.manualOverride ? "true" : "false",
+      farm.pumpLifetimeMin
+    );
+
+    mqtt.publish(MQTT_TOPIC, payload, true);
+  }
+}
